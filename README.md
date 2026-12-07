@@ -71,6 +71,9 @@ Getting there meant solving a few puzzles. The short version:
   graphics libraries and never stopped reading on newer Windows Insider
   builds. It affects normal PCs on those builds too. Workaround: a handful of
   Microsoft-signed libraries from an older build.
+- **A bug in Apple's own hypervisor.** In nested mode it ignored memory
+  unmaps, so 3D graphics hung whenever DirectX 12 rebuilt its device. Our
+  QEMU patch works around it by flushing the guest's address translations.
 - **A stall once a minute.** A Windows security process restarted every
   minute, and each restart was very expensive inside a nested VM. Turning off
   one sub-feature fixed it – memory integrity itself stays on.
