@@ -11,7 +11,9 @@ memory integrity – running in a virtual machine on an Apple Silicon MacBook.**
 
 <sub>A real match, windowed next to the macOS Terminal (Apple M4 Pro, 24 GB). Player names blurred.</sub>
 
-▶️ **Video:** *coming soon*
+[![▶️ Watch the 1:29 video on YouTube](docs/img/video-thumb.jpg)](https://youtu.be/vJ2lgRTkhOQ)
+
+▶️ **[Watch the video (1:29)](https://youtu.be/vJ2lgRTkhOQ)**
 
 </div>
 
