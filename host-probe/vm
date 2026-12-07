@@ -1,0 +1,12 @@
+#!/bin/zsh
+# Run a command in the Windows HVCI VM over SSH (key auth, 127.0.0.1:2222 -> guest 22).
+# Usage: host-probe/vm 'PowerShell command'      (default shell is Windows PowerShell)
+#        host-probe/vm                           (interactive)
+#        host-probe/vm -cp local remote          (copy a file into the VM, scp)
+root="${0:A:h:h}"
+opts=(-i "$root/deps/ssh/vm_ed25519" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new
+      -o UserKnownHostsFile="$root/deps/ssh/known_hosts" -o ConnectTimeout=5 -o LogLevel=ERROR -o ServerAliveInterval=5 -o ServerAliveCountMax=6
+      -o ControlMaster=auto -o ControlPath=/tmp/qemu-hvci-ssh-%C -o ControlPersist=30m)
+if [[ "$1" == -cp ]]; then exec scp -P 2222 "${opts[@]}" "$2" "hvci@127.0.0.1:$3"; fi
+if [[ "$1" == -get ]]; then exec scp -P 2222 "${opts[@]}" "hvci@127.0.0.1:$2" "$3"; fi
+exec ssh -p 2222 "${opts[@]}" hvci@127.0.0.1 "$@"

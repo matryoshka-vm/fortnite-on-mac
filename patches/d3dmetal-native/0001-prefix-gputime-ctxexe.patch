@@ -1,0 +1,1471 @@
+diff --git a/meson.build b/meson.build
+index b89747b..6160772 100644
+--- a/meson.build
++++ b/meson.build
+@@ -70,6 +70,9 @@ dmn_sources = files(
+   'src/dmn_window.mm',
+   'src/dmn_gfxt_swapchain.mm',
+   'src/dmn_share_metal.mm',
++  'src/dmn_bigbuf.mm',
++  'src/dmn_prefix.mm',
++  'src/dmn_gputime.mm',
+   'src/dmn_sparse.mm',
+   'src/dmn_formats.mm',
+   'src/dmn_fence.cpp',
+diff --git a/src/dmn_bigbuf.mm b/src/dmn_bigbuf.mm
+new file mode 100644
+index 0000000..a899108
+--- /dev/null
++++ b/src/dmn_bigbuf.mm
+@@ -0,0 +1,173 @@
++/*
++ * Diagnostic: which parts of very large buffers does the game really use?
++ *
++ * The Triton guest driver turns a D3D12 reserved BUFFER into a fully backed
++ * committed one (its tiled-path test misses buffers), so each of Unreal's
++ * 2 GiB reserved buffers costs 2 GiB of wired GPU memory here, although the
++ * engine maps (commits) only part of it -- and that tile-mapping information
++ * never reaches the host. This module recovers it empirically: buffers of at
++ * least DMN_BIGBUF_MIN_MB (default 512) that D3DMetal creates are remembered,
++ * and a background thread copies each one in 64 MiB slices to a shared
++ * staging buffer every DMN_BIGBUF_SCAN seconds and records which 64 KiB tiles
++ * hold non-zero data. The summary (tiles in use now / ever, contiguous prefix,
++ * highest tile, ranges) is logged at WARN as "bigbuf:".
++ *
++ * Read-only: the buffers stay fully backed, nothing the game sees changes.
++ * Off unless DMN_BIGBUF_SCAN=<seconds> is set.
++ */
++#import <Metal/Metal.h>
++
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include <mutex>
++#include <string>
++#include <vector>
++
++#include "dmn_log.h"
++
++namespace {
++
++constexpr uint64_t kTile = 64 * 1024;
++constexpr uint64_t kSlice = 64ull << 20;
++
++struct Big {
++    id<MTLBuffer> buf;          /* retained */
++    uint64_t gpu, len, serial;
++    std::vector<uint8_t> ever;  /* per 64 KiB tile: ever seen non-zero */
++};
++
++std::mutex g_mtx;
++std::vector<Big*> g_bufs;
++bool g_thread;
++uint64_t g_serial;
++
++uint64_t env_u64(const char* name, uint64_t def) {
++    const char* e = getenv(name);
++    return (e && *e) ? strtoull(e, nullptr, 0) : def;
++}
++
++std::string ranges_str(const std::vector<uint8_t>& v, unsigned max_ranges, unsigned* nranges) {
++    std::string s;
++    unsigned n = 0;
++    size_t i = 0;
++    while (i < v.size()) {
++        if (!v[i]) { i++; continue; }
++        size_t j = i;
++        while (j < v.size() && v[j]) j++;
++        if (n < max_ranges) {
++            char b[64];
++            snprintf(b, sizeof b, "%s[%llu-%llu MiB)", s.empty() ? "" : " ",
++                     (unsigned long long)(i * kTile >> 20),
++                     (unsigned long long)((j * kTile + (1 << 20) - 1) >> 20));
++            s += b;
++        }
++        n++;
++        i = j;
++    }
++    if (n > max_ranges) s += " …";
++    *nranges = n;
++    return s;
++}
++
++void scan_one(Big* b, id<MTLCommandQueue> q, id<MTLBuffer> staging) {
++    const uint64_t ntiles = b->len / kTile;
++    std::vector<uint8_t> now(ntiles, 0);
++    for (uint64_t off = 0; off < b->len; off += kSlice) {
++        uint64_t n = b->len - off < kSlice ? b->len - off : kSlice;
++        @autoreleasepool {
++            id<MTLCommandBuffer> cb = [q commandBuffer];
++            id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
++            [be copyFromBuffer:b->buf sourceOffset:off toBuffer:staging destinationOffset:0 size:n];
++            [be endEncoding];
++            [cb commit];
++            [cb waitUntilCompleted];
++            if (cb.status != MTLCommandBufferStatusCompleted) {
++                DMN_WARN("bigbuf: #%llu scan copy failed at %llu MiB (status %ld)",
++                         (unsigned long long)b->serial, (unsigned long long)(off >> 20), (long)cb.status);
++                return;
++            }
++        }
++        const uint64_t* p = (const uint64_t*)[staging contents];
++        for (uint64_t t = 0; t < n / kTile; t++) {
++            const uint64_t* w = p + t * (kTile / 8);
++            bool nz = false;
++            for (uint64_t k = 0; k < kTile / 8; k++) if (w[k]) { nz = true; break; }
++            if (nz) { now[off / kTile + t] = 1; b->ever[off / kTile + t] = 1; }
++        }
++        usleep(20000);  /* pace: keep the copies from crowding the game's GPU work */
++    }
++    uint64_t cnow = 0, cever = 0, hi = 0, prefix = 0;
++    for (uint64_t t = 0; t < ntiles; t++) {
++        if (now[t]) cnow++;
++        if (b->ever[t]) { cever++; hi = t + 1; }
++    }
++    while (prefix < ntiles && b->ever[prefix]) prefix++;
++    unsigned nr = 0;
++    std::string r = ranges_str(b->ever, 8, &nr);
++    DMN_WARN("bigbuf: #%llu %llu MiB gpu 0x%llx: non-zero now %llu MiB, ever %llu MiB, "
++             "contiguous prefix %llu MiB, highest %llu MiB, %u range(s): %s",
++             (unsigned long long)b->serial, (unsigned long long)(b->len >> 20),
++             (unsigned long long)b->gpu, (unsigned long long)(cnow * kTile >> 20),
++             (unsigned long long)(cever * kTile >> 20), (unsigned long long)(prefix * kTile >> 20),
++             (unsigned long long)(hi * kTile >> 20), nr, r.c_str());
++}
++
++void* scanner(void*) {
++    pthread_setname_np("dmn-bigbuf-scan");
++    const uint64_t interval = env_u64("DMN_BIGBUF_SCAN", 30);
++    id<MTLDevice> dev = nil;
++    id<MTLCommandQueue> q = nil;
++    id<MTLBuffer> staging = nil;
++    for (;;) {
++        sleep((unsigned)interval);
++        std::vector<Big*> list;
++        {
++            std::lock_guard<std::mutex> lk(g_mtx);
++            list = g_bufs;
++        }
++        for (Big* b : list) {
++            if (!dev) {
++                dev = [[b->buf device] retain];
++                q = [dev newCommandQueue];
++                staging = [dev newBufferWithLength:kSlice options:MTLResourceStorageModeShared];
++                if (!q || !staging) {
++                    DMN_WARN("bigbuf: cannot create scan queue/staging buffer");
++                    return nullptr;
++                }
++            }
++            if ([b->buf device] != dev) continue;
++            scan_one(b, q, staging);
++        }
++    }
++    return nullptr;
++}
++
++} // namespace
++
++/* Called from the buffer-creation swizzles with each buffer D3DMetal makes. */
++extern "C" void dmn_bigbuf_note(id obj) {
++    static int enabled = -1;
++    if (enabled < 0) enabled = env_u64("DMN_BIGBUF_SCAN", 0) > 0;
++    if (!enabled || !obj) return;
++    id<MTLBuffer> buf = (id<MTLBuffer>)obj;
++    const uint64_t len = [buf length];
++    if (len < (env_u64("DMN_BIGBUF_MIN_MB", 512) << 20)) return;
++    const uint64_t gpu = [buf gpuAddress];
++    std::lock_guard<std::mutex> lk(g_mtx);
++    for (Big* b : g_bufs)
++        if (b->gpu == gpu && b->len == len) return;  /* a second view of the same memory */
++    Big* b = new Big{[buf retain], gpu, len, ++g_serial, std::vector<uint8_t>(len / kTile, 0)};
++    g_bufs.push_back(b);
++    DMN_WARN("bigbuf: #%llu noted %llu MiB buffer, gpu 0x%llx (storage %lu)",
++             (unsigned long long)b->serial, (unsigned long long)(len >> 20),
++             (unsigned long long)gpu, (unsigned long)[buf storageMode]);
++    if (!g_thread) {
++        g_thread = true;
++        pthread_t t;
++        pthread_create(&t, nullptr, scanner, nullptr);
++        pthread_detach(t);
++    }
++}
+diff --git a/src/dmn_com_hooks.cpp b/src/dmn_com_hooks.cpp
+index 0729bcd..71f70fc 100644
+--- a/src/dmn_com_hooks.cpp
++++ b/src/dmn_com_hooks.cpp
+@@ -51,6 +51,8 @@
+ #include "dmn_log.h"
+ #include "dmn_private.h"
+ #include "dmn_share.h"
++extern "C" bool dmn_prefix_arm(uint64_t width);   /* dmn_prefix.mm */
++extern "C" void dmn_prefix_disarm(void);
+ #include "dmn_sparse.h"
+ 
+ /* D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, absent from the vendored d3d12.h.
+@@ -762,6 +764,8 @@ HRESULT STDMETHODCALLTYPE hook_d3d12_CreateGraphicsPipelineState(ID3D12Device*,
+     const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void**);
+ HRESULT STDMETHODCALLTYPE hook_d3d12_CreateComputePipelineState(ID3D12Device*,
+     const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**);
++HRESULT STDMETHODCALLTYPE hook_d3d12_CreatePipelineState(ID3D12Device2*,
++    const void*, REFIID, void**);
+ HRESULT STDMETHODCALLTYPE hook_d3d12_CreateCommandQueue1(ID3D12Device9*,
+     const D3D12_COMMAND_QUEUE_DESC*, REFIID, REFIID, void**);
+ HRESULT STDMETHODCALLTYPE hook_d3d12_SetEventOnMultipleFenceCompletion(ID3D12Device1*,
+@@ -770,6 +774,8 @@ HRESULT STDMETHODCALLTYPE hook_d3d12_SetEventOnMultipleFenceCompletion(ID3D12Dev
+ /* D3D12 queue + fence object. */
+ HRESULT STDMETHODCALLTYPE hook_queue_Signal(ID3D12CommandQueue*, ID3D12Fence*, UINT64);
+ HRESULT STDMETHODCALLTYPE hook_queue_Wait(ID3D12CommandQueue*, ID3D12Fence*, UINT64);
++void STDMETHODCALLTYPE hook_queue_ExecuteCommandLists(ID3D12CommandQueue*, UINT,
++                                                      ID3D12CommandList* const*);
+ /* Declared with the REAL 10-parameter signature (MSDN: pHeap is the 5th
+  * parameter). The vendored d3d12.h mis-declares this method WITHOUT the heap
+  * parameter — only its slot index is borrowed from that declaration; calling
+@@ -851,9 +857,11 @@ DMN_HOOK_STATE(d3d12_CreateCommandList1);
+ DMN_HOOK_STATE(d3d12_CreateCommandQueue1);
+ DMN_HOOK_STATE(d3d12_CreateGraphicsPipelineState);
+ DMN_HOOK_STATE(d3d12_CreateComputePipelineState);
++DMN_HOOK_STATE(d3d12_CreatePipelineState);
+ DMN_HOOK_STATE(d3d12_SetEventOnMultipleFenceCompletion);
+ DMN_HOOK_STATE(queue_Signal);
+ DMN_HOOK_STATE(queue_Wait);
++DMN_HOOK_STATE(queue_ExecuteCommandLists);
+ DMN_HOOK_STATE(queue_UpdateTileMappings);
+ DMN_HOOK_STATE(queue_CopyTileMappings);
+ DMN_HOOK_STATE(cmdlist_CopyTiles);
+@@ -2343,8 +2351,17 @@ HRESULT STDMETHODCALLTYPE hook_d3d12_CreateCommittedResource(
+     if (!orig)
+         return E_FAIL;
+     auto call = [&] { return orig(This, hp, flags, desc, state, clear, riid, out); };
+-    if (dmn_share_is_armed() || !desc || !(flags & D3D12_HEAP_FLAG_SHARED))
+-        return call();
++    if (dmn_share_is_armed() || !desc || !(flags & D3D12_HEAP_FLAG_SHARED)) {
++        /* Big DEFAULT buffers (the guest driver's committed stand-ins for
++         * reserved buffers): prefix-backed sparse buffer, see dmn_prefix.mm. */
++        if (desc && !dmn_share_is_armed() && hp && hp->Type == D3D12_HEAP_TYPE_DEFAULT &&
++            desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
++            if (dmn_prefix_arm(desc->Width))
++                flags = (D3D12_HEAP_FLAGS)(flags | 0x1000 /* D3D12_HEAP_FLAG_CREATE_NOT_ZEROED */);
++        HRESULT hr = call();
++        dmn_prefix_disarm();
++        return hr;
++    }
+     return d12_create_shared(desc, out, call);
+ }
+ 
+@@ -2360,8 +2377,17 @@ HRESULT STDMETHODCALLTYPE hook_d3d12_CreateCommittedResource1(
+         return E_FAIL;
+     auto call = [&] { return orig(This, hp, flags, desc, state, clear, session,
+                                   riid, out); };
+-    if (dmn_share_is_armed() || !desc || !(flags & D3D12_HEAP_FLAG_SHARED))
+-        return call();
++    if (dmn_share_is_armed() || !desc || !(flags & D3D12_HEAP_FLAG_SHARED)) {
++        /* Big DEFAULT buffers (the guest driver's committed stand-ins for
++         * reserved buffers): prefix-backed sparse buffer, see dmn_prefix.mm. */
++        if (desc && !dmn_share_is_armed() && hp && hp->Type == D3D12_HEAP_TYPE_DEFAULT &&
++            desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
++            if (dmn_prefix_arm(desc->Width))
++                flags = (D3D12_HEAP_FLAGS)(flags | 0x1000 /* D3D12_HEAP_FLAG_CREATE_NOT_ZEROED */);
++        HRESULT hr = call();
++        dmn_prefix_disarm();
++        return hr;
++    }
+     return d12_create_shared(desc, out, call);
+ }
+ 
+@@ -2377,8 +2403,17 @@ HRESULT STDMETHODCALLTYPE hook_d3d12_CreateCommittedResource2(
+         return E_FAIL;
+     auto call = [&] { return orig(This, hp, flags, desc, state, clear, session,
+                                   riid, out); };
+-    if (dmn_share_is_armed() || !desc || !(flags & D3D12_HEAP_FLAG_SHARED))
+-        return call();
++    if (dmn_share_is_armed() || !desc || !(flags & D3D12_HEAP_FLAG_SHARED)) {
++        /* Big DEFAULT buffers (the guest driver's committed stand-ins for
++         * reserved buffers): prefix-backed sparse buffer, see dmn_prefix.mm. */
++        if (desc && !dmn_share_is_armed() && hp && hp->Type == D3D12_HEAP_TYPE_DEFAULT &&
++            desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
++            if (dmn_prefix_arm(desc->Width))
++                flags = (D3D12_HEAP_FLAGS)(flags | 0x1000 /* D3D12_HEAP_FLAG_CREATE_NOT_ZEROED */);
++        HRESULT hr = call();
++        dmn_prefix_disarm();
++        return hr;
++    }
+     return d12_create_shared(desc, out, call);
+ }
+ 
+@@ -2395,8 +2430,17 @@ HRESULT STDMETHODCALLTYPE hook_d3d12_CreateCommittedResource3(
+         return E_FAIL;
+     auto call = [&] { return orig(This, hp, flags, desc, layout, clear, session,
+                                   num_castable, castable, riid, out); };
+-    if (dmn_share_is_armed() || !desc || !(flags & D3D12_HEAP_FLAG_SHARED))
+-        return call();
++    if (dmn_share_is_armed() || !desc || !(flags & D3D12_HEAP_FLAG_SHARED)) {
++        /* Big DEFAULT buffers (the guest driver's committed stand-ins for
++         * reserved buffers): prefix-backed sparse buffer, see dmn_prefix.mm. */
++        if (desc && !dmn_share_is_armed() && hp && hp->Type == D3D12_HEAP_TYPE_DEFAULT &&
++            desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
++            if (dmn_prefix_arm(desc->Width))
++                flags = (D3D12_HEAP_FLAGS)(flags | 0x1000 /* D3D12_HEAP_FLAG_CREATE_NOT_ZEROED */);
++        HRESULT hr = call();
++        dmn_prefix_disarm();
++        return hr;
++    }
+     return d12_create_shared(desc, out, call);
+ }
+ 
+@@ -2687,6 +2731,20 @@ HRESULT STDMETHODCALLTYPE hook_queue_Signal(
+     return hr;
+ }
+ 
++/* Timing only (dmn_gputime.mm): when the caller hands work to D3DMetal. */
++extern "C" void dmn_gputime_on_ecl(double t_begin, double t_end, unsigned n);
++extern "C" double dmn_gputime_now(void);
++extern "C" void dmn_gputime_on_pso(int kind, double t_begin, double t_end);
++void STDMETHODCALLTYPE hook_queue_ExecuteCommandLists(
++        ID3D12CommandQueue* This, UINT n, ID3D12CommandList* const* lists) {
++    auto orig = DMN_ORIG(queue_ExecuteCommandLists, This);
++    const double t0 = dmn_gputime_now();
++    if (orig)
++        orig(This, n, lists);
++    if (t0 > 0)
++        dmn_gputime_on_ecl(t0, dmn_gputime_now(), n);
++}
++
+ HRESULT STDMETHODCALLTYPE hook_queue_Wait(
+         ID3D12CommandQueue* This, ID3D12Fence* fence, UINT64 value) {
+     /* Import: arm a watcher that raises the local fence when the shared slot
+@@ -3317,6 +3375,8 @@ void patch_d3d12_queue(IUnknown* obj) {
+                                       reinterpret_cast<void**>(&q))) && q) {
+         DMN_PATCH(q, ID3D12CommandQueue, Signal, queue_Signal);
+         DMN_PATCH(q, ID3D12CommandQueue, Wait, queue_Wait);
++        DMN_PATCH(q, ID3D12CommandQueue, ExecuteCommandLists,
++                  queue_ExecuteCommandLists);
+         /* The vendored declaration's slot index is right even though its
+          * parameter list is not (see the forward declaration). */
+         DMN_PATCH(q, ID3D12CommandQueue, UpdateTileMappings,
+@@ -3367,7 +3427,10 @@ HRESULT STDMETHODCALLTYPE hook_d3d12_CreateGraphicsPipelineState(
+         if (changed)
+             desc = &norm;
+     }
+-    return orig(This, desc, riid, out);
++    const double t0 = dmn_gputime_now();
++    HRESULT hr = orig(This, desc, riid, out);
++    dmn_gputime_on_pso(0, t0, dmn_gputime_now());
++    return hr;
+ }
+ 
+ HRESULT STDMETHODCALLTYPE hook_d3d12_CreateComputePipelineState(
+@@ -3383,7 +3446,22 @@ HRESULT STDMETHODCALLTYPE hook_d3d12_CreateComputePipelineState(
+         if (cs.apply(norm.CS))
+             desc = &norm;
+     }
+-    return orig(This, desc, riid, out);
++    const double t0 = dmn_gputime_now();
++    HRESULT hr = orig(This, desc, riid, out);
++    dmn_gputime_on_pso(1, t0, dmn_gputime_now());
++    return hr;
++}
++
++/* Pipeline-state streams (ID3D12Device2): timing only (gputime "pso"). */
++HRESULT STDMETHODCALLTYPE hook_d3d12_CreatePipelineState(
++        ID3D12Device2* This, const void* desc, REFIID riid, void** out) {
++    auto orig = DMN_ORIG(d3d12_CreatePipelineState, This);
++    if (!orig)
++        return E_FAIL;
++    const double t0 = dmn_gputime_now();
++    HRESULT hr = orig(This, desc, riid, out);
++    dmn_gputime_on_pso(2, t0, dmn_gputime_now());
++    return hr;
+ }
+ 
+ HRESULT STDMETHODCALLTYPE hook_d3d12_CreateCommandQueue(
+@@ -3814,6 +3892,12 @@ extern "C" void dmn_hooks_after_d3d12_device(void* device) {
+                   d3d12_SetResidencyPriority);
+         d1->Release();
+     }
++    ID3D12Device2* d2 = nullptr;
++    if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12Device2),
++                                      reinterpret_cast<void**>(&d2))) && d2) {
++        DMN_PATCH(d2, ID3D12Device2, CreatePipelineState, d3d12_CreatePipelineState);
++        d2->Release();
++    }
+     ID3D12Device3* dv3 = nullptr;
+     if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D12Device3),
+                                       reinterpret_cast<void**>(&dv3))) && dv3) {
+diff --git a/src/dmn_gputime.mm b/src/dmn_gputime.mm
+new file mode 100644
+index 0000000..a0707f5
+--- /dev/null
++++ b/src/dmn_gputime.mm
+@@ -0,0 +1,526 @@
++/*
++ * GPU time per Metal command buffer, and what gates it (diagnostic).
++ *
++ * swz_cb_commit calls dmn_gputime_commit() for every command buffer D3DMetal
++ * commits. A completion handler records commit time, GPUStartTime and
++ * GPUEndTime (all CACurrentMediaTime seconds). Every DMN_GPUTIME_SEC seconds
++ * (default 10) one "gputime:" line per process summarises the window:
++ *
++ *   cbs       committed buffers completed in the window, per second
++ *   busy      union of [GPUStart, GPUEnd] intervals / window length
++ *             (how much of the wall time this process had work on the GPU)
++ *   sum       sum of the buffers' own GPU durations / window (> busy means
++ *             buffers overlapped on the GPU)
++ *   dur       per-buffer GPU duration mean / p50 / p90 / max (ms)
++ *   wait      commit -> GPUStart mean / p90 / max (ms): time a committed
++ *             buffer waited before the GPU began it (backlog / scheduling)
++ *   gaps      idle stretches between busy intervals: count >= 1 ms, sum,
++ *             max (ms)
++ *   hist      GPU duration buckets <0.1 <0.5 <2 <8 <33 >=33 ms
++ *   err       buffers that completed with an error
++ *
++ * Event part (DMN_GPUTIME_EV, default on with DMN_GPUTIME): the command
++ * buffer's encodeWaitForEvent / encodeSignalEvent and every CPU
++ * -[MTLSharedEvent setSignaledValue:] are recorded. When a buffer that
++ * waited completes, each wait is matched to the first recorded signal of
++ * that event reaching the value. A second line "gputime-ev:" gives
++ *
++ *   waits     event waits in the window and buffers that had any
++ *   before    waits already satisfied when the buffer was committed
++ *   cpu/gpu   waits released after commit by a CPU setSignaledValue: or by
++ *             another command buffer's GPU signal: count, mean / max time
++ *             commit -> signal ("pend") and mean signal -> GPUStart ("go")
++ *   unres     waits with no matching recorded signal
++ *   c2s       commit -> GPUStart mean for buffers with a wait released
++ *             after commit vs for all other buffers
++ *   callers   top CPU signallers (image+offset of the setSignaledValue:
++ *             call site) with counts
++ *
++ * DMN_GPUTIME=0 disables everything (no handler is added).
++ */
++
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#import <QuartzCore/QuartzCore.h>
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <deque>
++#include <dlfcn.h>
++#include <mutex>
++#include <sys/time.h>
++#include <time.h>
++#include <unistd.h>
++#include <unordered_map>
++#include <vector>
++
++#include "dmn_log.h"
++
++namespace {
++
++struct Rec {
++    double commit, start, end;
++    bool err;
++};
++
++struct WaitRec {
++    void* ev;
++    uint64_t v;
++    int at_commit; /* -1 unknown (not a shared event), 0 pending, 1 satisfied */
++};
++
++struct CbInfo {
++    std::vector<WaitRec> waits;
++    std::vector<std::pair<void*, uint64_t>> sigs;
++};
++
++enum { SRC_CPU = 0, SRC_GPU = 1 };
++
++struct SigRec {
++    uint64_t v;
++    double t;
++    int src;
++    double commit; /* GPU source: when the signalling buffer was committed */
++};
++
++struct SrcAcc {
++    unsigned n = 0;
++    double pend = 0, pend_max = 0, go = 0;
++    unsigned late = 0;  /* GPU: signaller committed after the waiter */
++    double late_ms = 0; /* ... by this much in total */
++};
++
++struct EvAcc {
++    unsigned waits = 0, cbs_with_waits = 0, before = 0, unres = 0;
++    SrcAcc src[2];
++    unsigned gated_cbs = 0, other_cbs = 0;
++    double gated_c2s = 0, other_c2s = 0;
++    std::unordered_map<const void*, unsigned> callers;
++};
++
++std::mutex g_lock;
++std::vector<Rec> g_recs;
++double g_window_start = 0;
++double g_period = 10.0;
++unsigned long long g_total = 0;
++
++std::unordered_map<void*, CbInfo> g_cbinfo;                 /* g_lock */
++std::unordered_map<void*, std::deque<SigRec>> g_sigs;       /* g_lock */
++EvAcc g_ev;                                                 /* g_lock */
++struct Ecl { double b, e; unsigned n; };
++std::vector<Ecl> g_ecl;                                     /* g_lock */
++Ecl g_ecl_last{0, 0, 0};                                    /* g_lock */
++/* Pipeline-state creation (hook_d3d12_Create*PipelineState): D3DMetal
++ * translates and compiles the shaders inside the call. */
++struct PsoAcc { unsigned n = 0, slow = 0, logged = 0; double sum = 0, max = 0;
++                unsigned kind[3] = {}; };
++PsoAcc g_pso;                                               /* g_lock */
++constexpr size_t kSigKeep = 256;
++
++bool enabled() {
++    static int en = -1;
++    if (en < 0) {
++        const char* e = getenv("DMN_GPUTIME");
++        en = !(e && !strcmp(e, "0"));
++        if (const char* p = getenv("DMN_GPUTIME_SEC")) {
++            double v = atof(p);
++            if (v >= 0.5)
++                g_period = v;
++        }
++    }
++    return en;
++}
++
++bool ev_enabled() {
++    static int en = -1;
++    if (en < 0) {
++        const char* e = getenv("DMN_GPUTIME_EV");
++        en = enabled() && !(e && !strcmp(e, "0"));
++    }
++    return en;
++}
++
++void sig_push(void* ev, uint64_t v, double t, int src, double commit = 0) {
++    auto& d = g_sigs[ev];
++    d.push_back(SigRec{v, t, src, commit});
++    if (d.size() > kSigKeep)
++        d.pop_front();
++}
++
++/* First recorded signal of `ev` that reached `v`. */
++const SigRec* sig_find(void* ev, uint64_t v) {
++    auto it = g_sigs.find(ev);
++    if (it == g_sigs.end())
++        return nullptr;
++    for (const SigRec& s : it->second)
++        if (s.v >= v)
++            return &s;
++    return nullptr;
++}
++
++double pct(std::vector<double>& v, double q) {
++    if (v.empty())
++        return 0;
++    size_t i = (size_t)(q * (v.size() - 1) + 0.5);
++    return v[std::min(i, v.size() - 1)];
++}
++
++void report(std::vector<Rec>& recs, double t0, double t1, std::vector<Ecl>& ecl) {
++    const double win = t1 - t0;
++    if (win <= 0 || recs.empty())
++        return;
++
++    std::vector<double> dur, wait;
++    dur.reserve(recs.size());
++    wait.reserve(recs.size());
++    unsigned hist[6] = {};
++    unsigned errs = 0, valid = 0;
++    double sum = 0, wsum = 0;
++    struct Iv { double s, e, c; };
++    std::vector<Iv> iv;
++    iv.reserve(recs.size());
++    for (const Rec& r : recs) {
++        if (r.err)
++            errs++;
++        if (!(r.end > r.start) || r.start <= 0)
++            continue;
++        valid++;
++        double d = (r.end - r.start) * 1e3;
++        dur.push_back(d);
++        sum += d;
++        double w = (r.start - r.commit) * 1e3;
++        if (w < 0)
++            w = 0;
++        wait.push_back(w);
++        wsum += w;
++        hist[d < 0.1 ? 0 : d < 0.5 ? 1 : d < 2 ? 2 : d < 8 ? 3 : d < 33 ? 4 : 5]++;
++        iv.push_back(Iv{r.start, r.end, r.commit});
++    }
++    if (!valid) {
++        DMN_WARN("gputime: pid %d win %.1fs cbs %zu (no GPU timestamps) err %u",
++                 getpid(), win, recs.size(), errs);
++        return;
++    }
++    std::sort(iv.begin(), iv.end(), [](const Iv& a, const Iv& b) { return a.s < b.s; });
++    double busy = 0, gap_sum = 0, gap_max = 0;
++    unsigned gaps = 0;
++    /* Each gap >= 1 ms is split at the commit of the buffer that ends it:
++     * before that commit nothing of this process was waiting ("starved"),
++     * after it the buffer was committed but held back ("blocked"). A gap
++     * counts as starved when that is more than half of it. */
++    unsigned starved = 0;
++    double starved_ms = 0, blocked_ms = 0, starved_c2s = 0;
++    /* The starved part [idle, commit] is split again at the last
++     * ExecuteCommandLists call that began before that commit: before it the
++     * GPU waited for the caller (render server / guest) to hand work over
++     * ("feed"), after it for D3DMetal to encode and commit it ("enc"). */
++    std::sort(ecl.begin(), ecl.end(), [](const Ecl& a, const Ecl& b) { return a.b < b.b; });
++    double feed_ms = 0, enc_ms = 0;
++    double cs = iv[0].s, ce = iv[0].e;
++    for (size_t i = 1; i < iv.size(); i++) {
++        if (iv[i].s <= ce) {
++            ce = std::max(ce, iv[i].e);
++        } else {
++            busy += ce - cs;
++            double g = (iv[i].s - ce) * 1e3;
++            if (g >= 1.0) {
++                gaps++;
++                gap_sum += g;
++                double sp = std::min(g, std::max(0.0, (iv[i].c - ce) * 1e3));
++                starved_ms += sp;
++                blocked_ms += g - sp;
++                if (sp > 0 && !ecl.empty()) {
++                    auto it = std::upper_bound(ecl.begin(), ecl.end(), iv[i].c,
++                        [](double t, const Ecl& x) { return t < x.b; });
++                    if (it != ecl.begin()) {
++                        double eb = std::prev(it)->b;
++                        double f = std::min(sp, std::max(0.0, (eb - ce) * 1e3));
++                        feed_ms += f;
++                        enc_ms += sp - f;
++                    }
++                }
++                if (sp > g / 2) {
++                    starved++;
++                    starved_c2s += (iv[i].s - iv[i].c) * 1e3;
++                }
++            }
++            gap_max = std::max(gap_max, g);
++            cs = iv[i].s;
++            ce = iv[i].e;
++        }
++    }
++    busy += ce - cs;
++
++    double ecl_mean = 0, ecl_max = 0;
++    for (const Ecl& x : ecl) {
++        double d = (x.e - x.b) * 1e3;
++        ecl_mean += d;
++        ecl_max = std::max(ecl_max, d);
++    }
++    if (!ecl.empty())
++        ecl_mean /= ecl.size();
++    std::sort(dur.begin(), dur.end());
++    std::sort(wait.begin(), wait.end());
++    DMN_WARN("gputime: pid %d win %.1fs cbs %u (%.0f/s) busy %.1f%% sum %.1f%% "
++             "dur ms mean %.2f p50 %.2f p90 %.2f max %.1f | wait ms mean %.2f "
++             "p90 %.2f max %.1f | gaps>=1ms %u sum %.0f max %.1f | hist "
++             "%u/%u/%u/%u/%u/%u err %u total %llu | starved %u %.0f ms "
++             "(c2s %.2f) blocked %u %.0f ms | ecl %zu (%.0f/s) call ms mean %.2f "
++             "max %.1f | starved split feed %.0f enc %.0f ms",
++             getpid(), win, valid, valid / win, busy / win * 100.0,
++             sum / 1e3 / win * 100.0, sum / valid, pct(dur, 0.5), pct(dur, 0.9),
++             dur.back(), wsum / valid, pct(wait, 0.9), wait.back(), gaps,
++             gap_sum, gap_max, hist[0], hist[1], hist[2], hist[3], hist[4],
++             hist[5], errs, g_total, starved, starved_ms,
++             starved ? starved_c2s / starved : 0, gaps - starved, blocked_ms,
++             ecl.size(), ecl.size() / win, ecl_mean, ecl_max, feed_ms, enc_ms);
++}
++
++void report_ev(EvAcc& a) {
++    if (!a.waits && a.callers.empty())
++        return;
++    std::vector<std::pair<unsigned, const void*>> top;
++    for (auto& kv : a.callers)
++        top.emplace_back(kv.second, kv.first);
++    std::sort(top.begin(), top.end(),
++              [](auto& x, auto& y) { return x.first > y.first; });
++    char callers[512] = "";
++    size_t off = 0;
++    for (size_t i = 0; i < top.size() && i < 4; i++) {
++        Dl_info di{};
++        const char* name = "?";
++        uintptr_t rel = (uintptr_t)top[i].second;
++        if (dladdr(top[i].second, &di) && di.dli_fname) {
++            name = strrchr(di.dli_fname, '/') ? strrchr(di.dli_fname, '/') + 1
++                                              : di.dli_fname;
++            rel = (uintptr_t)top[i].second - (uintptr_t)di.dli_fbase;
++        }
++        off += snprintf(callers + off, sizeof callers - off, "%s%s+0x%lx:%u",
++                        i ? " " : "", name, (unsigned long)rel, top[i].first);
++        if (off >= sizeof callers)
++            break;
++    }
++    const SrcAcc& c = a.src[SRC_CPU];
++    const SrcAcc& g = a.src[SRC_GPU];
++    DMN_WARN("gputime-ev: pid %d waits %u in %u cbs | before %u | cpu %u pend "
++             "%.2f/%.1f go %.2f | gpu %u pend %.2f/%.1f go %.2f late %u %.2f | unres %u | c2s "
++             "gated %u %.2f other %u %.2f | callers %s",
++             getpid(), a.waits, a.cbs_with_waits, a.before, c.n,
++             c.n ? c.pend / c.n : 0, c.pend_max, c.n ? c.go / c.n : 0, g.n,
++             g.n ? g.pend / g.n : 0, g.pend_max, g.n ? g.go / g.n : 0, g.late,
++             g.late ? g.late_ms / g.late : 0, a.unres,
++             a.gated_cbs, a.gated_cbs ? a.gated_c2s / a.gated_cbs : 0,
++             a.other_cbs, a.other_cbs ? a.other_c2s / a.other_cbs : 0,
++             callers[0] ? callers : "-");
++}
++
++/* Called with g_lock held, after the buffer completed. */
++void account_waits(const CbInfo& info, const Rec& r) {
++    bool gated = false;
++    if (!info.waits.empty())
++        g_ev.cbs_with_waits++;
++    for (const WaitRec& w : info.waits) {
++        g_ev.waits++;
++        if (w.at_commit == 1) {
++            g_ev.before++;
++            continue;
++        }
++        const SigRec* s = sig_find(w.ev, w.v);
++        if (!s) {
++            g_ev.unres++;
++            continue;
++        }
++        if (s->t <= r.commit) {
++            g_ev.before++;
++            continue;
++        }
++        gated = true;
++        SrcAcc& a = g_ev.src[s->src];
++        double pend = (s->t - r.commit) * 1e3;
++        double go = r.start > 0 ? (r.start - s->t) * 1e3 : 0;
++        a.n++;
++        a.pend += pend;
++        a.pend_max = std::max(a.pend_max, pend);
++        a.go += go;
++        if (s->src == SRC_GPU && s->commit > r.commit) {
++            a.late++;
++            a.late_ms += (s->commit - r.commit) * 1e3;
++        }
++    }
++    if (r.start > 0) {
++        double c2s = std::max(0.0, (r.start - r.commit) * 1e3);
++        if (gated) {
++            g_ev.gated_cbs++;
++            g_ev.gated_c2s += c2s;
++        } else {
++            g_ev.other_cbs++;
++            g_ev.other_c2s += c2s;
++        }
++    }
++}
++
++} // namespace
++
++extern "C" double dmn_gputime_now(void) {
++    return enabled() ? CACurrentMediaTime() : 0;
++}
++
++extern "C" void dmn_gputime_on_ecl(double t_begin, double t_end, unsigned n) {
++    std::lock_guard<std::mutex> lk(g_lock);
++    g_ecl.push_back(Ecl{t_begin, t_end, n});
++    g_ecl_last = g_ecl.back();
++}
++
++/* DMN_PSO_SLOW_MS (default 30): log every pipeline creation at least this
++ * long with wall-clock time ("pso slow:", at most 30 lines per window). */
++static double pso_slow_ms() {
++    static double v = -1;
++    if (v < 0) {
++        const char* e = getenv("DMN_PSO_SLOW_MS");
++        v = e ? atof(e) : 30.0;
++        if (v <= 0)
++            v = 30.0;
++    }
++    return v;
++}
++
++extern "C" void dmn_gputime_on_pso(int kind, double t_begin, double t_end) {
++    if (!enabled() || t_begin <= 0 || t_end < t_begin)
++        return;
++    const double ms = (t_end - t_begin) * 1e3;
++    bool log = false;
++    {
++        std::lock_guard<std::mutex> lk(g_lock);
++        g_pso.n++;
++        g_pso.sum += ms;
++        if (ms > g_pso.max)
++            g_pso.max = ms;
++        if (kind >= 0 && kind < 3)
++            g_pso.kind[kind]++;
++        if (ms >= pso_slow_ms()) {
++            g_pso.slow++;
++            if (g_pso.logged < 30) {
++                g_pso.logged++;
++                log = true;
++            }
++        }
++    }
++    if (log) {
++        struct timeval tv;
++        gettimeofday(&tv, nullptr);
++        struct tm lt;
++        localtime_r(&tv.tv_sec, &lt);
++        static const char* names[3] = {"gfx", "cs", "stream"};
++        DMN_WARN("pso slow: %02d:%02d:%02d.%03d pid %d %s %.1f ms", lt.tm_hour, lt.tm_min,
++                 lt.tm_sec, (int)(tv.tv_usec / 1000), getpid(),
++                 (kind >= 0 && kind < 3) ? names[kind] : "?", ms);
++    }
++}
++
++static void report_pso(const PsoAcc& a, double win) {
++    if (!a.n || win <= 0)
++        return;
++    DMN_WARN("gputime-pso: pid %d win %.1fs pso %u (gfx %u cs %u stream %u) ms sum %.0f "
++             "mean %.1f max %.1f | >= %.0f ms: %u", getpid(), win, a.n, a.kind[0],
++             a.kind[1], a.kind[2], a.sum, a.sum / a.n, a.max, pso_slow_ms(), a.slow);
++}
++
++extern "C" bool dmn_gputime_events_enabled(void) {
++    return ev_enabled();
++}
++
++extern "C" void dmn_gputime_on_wait(id cb, id ev, uint64_t v) {
++    if (!ev_enabled() || !ev)
++        return;
++    std::lock_guard<std::mutex> lk(g_lock);
++    g_cbinfo[(__bridge void*)cb].waits.push_back(WaitRec{(__bridge void*)ev, v, -1});
++}
++
++extern "C" void dmn_gputime_on_signal(id cb, id ev, uint64_t v) {
++    if (!ev_enabled() || !ev)
++        return;
++    std::lock_guard<std::mutex> lk(g_lock);
++    g_cbinfo[(__bridge void*)cb].sigs.emplace_back((__bridge void*)ev, v);
++}
++
++extern "C" void dmn_gputime_on_cpu_signal(id ev, uint64_t v, const void* caller) {
++    if (!ev_enabled() || !ev)
++        return;
++    const double now = CACurrentMediaTime();
++    std::lock_guard<std::mutex> lk(g_lock);
++    sig_push((__bridge void*)ev, v, now, SRC_CPU);
++    g_ev.callers[caller]++;
++}
++
++extern "C" void dmn_gputime_commit(id cbid) {
++    if (!enabled())
++        return;
++    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)cbid;
++    /* A buffer that is already committed (or later) no longer takes
++     * handlers; Metal asserts on that, so leave it alone. */
++    if (cb.status != MTLCommandBufferStatusNotEnqueued &&
++        cb.status != MTLCommandBufferStatusEnqueued)
++        return;
++    const double commit = CACurrentMediaTime();
++
++    __block CbInfo* info = nullptr;
++    if (ev_enabled()) {
++        std::lock_guard<std::mutex> lk(g_lock);
++        auto it = g_cbinfo.find((__bridge void*)cbid);
++        if (it != g_cbinfo.end()) {
++            info = new CbInfo(std::move(it->second));
++            g_cbinfo.erase(it);
++        }
++    }
++    if (info) {
++        for (WaitRec& w : info->waits) {
++            id ev = (__bridge id)w.ev;
++            if ([ev respondsToSelector:@selector(signaledValue)])
++                w.at_commit = ((id<MTLSharedEvent>)ev).signaledValue >= w.v ? 1 : 0;
++        }
++    }
++
++    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
++        Rec r{commit, done.GPUStartTime, done.GPUEndTime,
++              done.status == MTLCommandBufferStatusError};
++        const double now = CACurrentMediaTime();
++        std::vector<Rec> out;
++        std::vector<Ecl> ecl_out;
++        EvAcc ev_out;
++        PsoAcc pso_out;
++        double t0 = 0;
++        {
++            std::lock_guard<std::mutex> lk(g_lock);
++            if (info) {
++                for (auto& s : info->sigs)
++                    sig_push(s.first, s.second, r.end > 0 ? r.end : now, SRC_GPU,
++                             commit);
++                account_waits(*info, r);
++            }
++            if (g_window_start == 0)
++                g_window_start = now;
++            g_recs.push_back(r);
++            g_total++;
++            if (now - g_window_start >= g_period) {
++                out.swap(g_recs);
++                std::swap(ev_out, g_ev);
++                std::swap(pso_out, g_pso);
++                ecl_out.swap(g_ecl);
++                /* seed the next window with the newest call so a gap at
++                 * its start can still be split */
++                if (g_ecl_last.b > 0)
++                    g_ecl.push_back(g_ecl_last);
++                t0 = g_window_start;
++                g_window_start = now;
++            }
++        }
++        delete info;
++        if (!out.empty()) {
++            report(out, t0, now, ecl_out);
++            report_ev(ev_out);
++            report_pso(pso_out, now - t0);
++        }
++    }];
++}
+diff --git a/src/dmn_init.cpp b/src/dmn_init.cpp
+index 8a8ae64..3ec49ae 100644
+--- a/src/dmn_init.cpp
++++ b/src/dmn_init.cpp
+@@ -24,6 +24,7 @@
+ 
+ #include "dmn_gfxt.h"
+ #include "dmn_private.h"
++#include <crt_externs.h>
+ 
+ DmnFrameworkApi g_dmn_api = {};
+ 
+@@ -244,10 +245,43 @@ const std::string& dmn_framework_resources_dir() { return g_resources_dir; }
+ /* The embedder's check that this library and it agree on directx-native. */
+ extern "C" DXN_DEFINE_NATIVE_ABI_VERSION(dmn_)
+ 
++/* 2026-11-30 (QEMU-HVCI): UTM's virgl_render_server runs one worker process
++ * per guest context, started with "--worker-context-name <guest exe>". It
++ * never calls dmn_set_executable_path, so every worker reports
++ * .../virgl_render_server to D3DMetal, all share d3dm/virgl_render_server/
++ * shaders.cache and each takes the first unlocked MTLGPUFamilyApple9_N slot
++ * -> a game lands in a different (often cold) shader-cache slot per run and
++ * recompiles hundreds of pipelines in its first match. Use the guest exe name
++ * instead (also what the per-app profile matcher wants for a VM display
++ * server). DMN_CTX_EXE=0 turns this off. */
++static void dmn_exe_from_worker_context() {
++    const char* e = getenv("DMN_CTX_EXE");
++    if (e && e[0] == '0')
++        return;
++    int argc = *_NSGetArgc();
++    char** argv = *_NSGetArgv();
++    for (int i = 1; i + 1 < argc; i++) {
++        if (strcmp(argv[i], "--worker-context-name") == 0) {
++            const char* name = argv[i + 1];
++            if (name && *name && strchr(name, '/') == nullptr && name[0] != '-') {
++                dmn_set_executable_path(name);
++                /* D3DMetal names its disk shader cache after getprogname()
++                 * (host test: setprogname -> d3dm/<name>/), not after the
++                 * GFXT executable path; argv storage outlives the process. */
++                setprogname(name);
++                DMN_WARN("worker context exe '%s' used as executable path "
++                         "(shader cache / app profile)", name);
++            }
++            return;
++        }
++    }
++}
++
+ extern "C" dmn_result dmn_init(const dmn_options* options) {
+     std::lock_guard<std::mutex> lock(g_init_mutex);
+     if (g_initialized)
+         return g_init_result;
++    dmn_exe_from_worker_context();
+     g_init_result = init_locked(options);
+     /* A missing framework is retryable with different options; anything
+      * past dlopen is latched (GFXT_Initialize must run at most once). */
+diff --git a/src/dmn_prefix.mm b/src/dmn_prefix.mm
+new file mode 100644
+index 0000000..9402bbc
+--- /dev/null
++++ b/src/dmn_prefix.mm
+@@ -0,0 +1,315 @@
++/*
++ * Prefix-backed big buffers ("DMN_PREFIX").
++ *
++ * Why: the Triton guest driver turns D3D12 reserved BUFFERS into fully backed
++ * committed buffers (its tiled-path test misses buffers) and drops the tile
++ * mappings, so each of Unreal's 2 GiB reserved buffers became 2 GiB of wired
++ * GPU memory here. Measured in Fortnite (dmn_bigbuf.mm): four 2 GiB buffers
++ * hold < 5 MiB of data in total, always a prefix at offset 0.
++ *
++ * What: when the D3D12 hooks see a committed DEFAULT buffer of at least
++ * DMN_PREFIX_MIN_MB (1024) they arm this module; D3DMetal's dedicated heap for
++ * it is replaced by a small placement heap, and the buffer D3DMetal cuts from
++ * that heap by a Metal 4 placement sparse buffer of the full size:
++ *   [0, DMN_PREFIX_MB (64))          mapped to real heap tiles,
++ *   the rest, in DMN_PREFIX_GROUP_MB (32) groups, each group's tiles all
++ *   mapped to ONE sentinel tile of its own.
++ * A watcher thread reads the sentinels every DMN_PREFIX_POLL_MS (500); a
++ * non-zero sentinel means the game wrote into that group, which then gets real
++ * tiles (a new heap per growth). The first write into a not yet backed group
++ * is lost (it landed on the sentinel); that is logged as "prefix: grew".
++ * Everything starts zero-filled (committed D3D12 resources read zero).
++ * DMN_PREFIX=0 turns the module off (default on).
++ */
++#import <Metal/Metal.h>
++
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include <mutex>
++#include <vector>
++
++#include "dmn_log.h"
++
++extern "C" void dmn_sub_resource_track(id res, int sparse);
++
++namespace {
++
++constexpr NSUInteger kTile = 64 * 1024;
++
++uint64_t env_u64(const char* name, uint64_t def) {
++    const char* e = getenv(name);
++    return (e && *e) ? strtoull(e, nullptr, 0) : def;
++}
++
++bool enabled() {
++    static int en = -1;
++    if (en < 0) {
++        const char* e = getenv("DMN_PREFIX");
++        en = !(e && !strcmp(e, "0"));
++        if (en) {
++            if (@available(macOS 26.0, *)) {
++            } else {
++                en = 0;
++            }
++        }
++    }
++    return en;
++}
++
++struct Rec {
++    id<MTLHeap> heap;           /* the substitute heap D3DMetal got; +1 ours */
++    id<MTLBuffer> buf;          /* the sparse buffer; +1 ours (nil until cut) */
++    std::vector<id<MTLHeap>> extra;   /* heaps backing grown groups, +1 each */
++    uint64_t len = 0, prefix_tiles = 0, group_tiles = 0, ngroups = 0, serial = 0;
++    std::vector<uint8_t> grown; /* per group: has real tiles now */
++};
++
++std::mutex g_mtx;
++std::vector<Rec*> g_recs;
++thread_local uint64_t t_armed;
++uint64_t g_serial;
++bool g_thread;
++id g_q4;                        /* id<MTL4CommandQueue> */
++id<MTLSharedEvent> g_ev;
++uint64_t g_ev_val;
++id<MTLCommandQueue> g_q;
++id<MTLBuffer> g_probe;          /* shared readback of sentinel tiles */
++
++API_AVAILABLE(macos(26.0))
++bool map_ops(id<MTLBuffer> buf, id<MTLHeap> heap,
++             const std::vector<MTL4UpdateSparseBufferMappingOperation>& ops) {
++    if (ops.empty()) return true;
++    id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)g_q4;
++    [q4 updateBufferMappings:buf heap:heap operations:ops.data() count:ops.size()];
++    uint64_t v = ++g_ev_val;
++    [q4 signalEvent:g_ev value:v];
++    return [g_ev waitUntilSignaledValue:v timeoutMS:10000];
++}
++
++bool fill_zero_ranges(id<MTLBuffer> buf, const std::vector<NSRange>& rs) {
++    @autoreleasepool {
++        id<MTLCommandBuffer> cb = [g_q commandBuffer];
++        id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
++        for (const NSRange& r : rs) [be fillBuffer:buf range:r value:0];
++        [be endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        return cb.status == MTLCommandBufferStatusCompleted;
++    }
++}
++
++bool fill_zero(id<MTLBuffer> buf, NSRange r) { return fill_zero_ranges(buf, {r}); }
++
++API_AVAILABLE(macos(26.0))
++bool ensure_queues(id<MTLDevice> dev) {
++    if (g_q4) return true;
++    g_q4 = [dev newMTL4CommandQueue];
++    g_ev = [dev newSharedEvent];
++    g_q = [dev newCommandQueue];
++    g_probe = [dev newBufferWithLength:kTile * 256 options:MTLResourceStorageModeShared];
++    return g_q4 && g_ev && g_q && g_probe;
++}
++
++/* Back group g (tiles [first, first+n)) with real tiles from a new heap. */
++API_AVAILABLE(macos(26.0))
++bool grow_group(Rec* r, uint64_t g) {
++    id<MTLDevice> dev = [r->buf device];
++    const uint64_t first = r->prefix_tiles + g * r->group_tiles;
++    uint64_t n = r->group_tiles;
++    if (first + n > r->len / kTile) n = r->len / kTile - first;
++    MTLHeapDescriptor* hd = [[MTLHeapDescriptor alloc] init];
++    hd.type = MTLHeapTypePlacement;
++    hd.storageMode = MTLStorageModePrivate;
++    hd.size = n * kTile;
++    hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
++    id<MTLHeap> h = [dev newHeapWithDescriptor:hd];
++    [hd release];
++    if (!h) return false;
++    std::vector<MTL4UpdateSparseBufferMappingOperation> ops{
++        { MTLSparseTextureMappingModeMap, NSMakeRange(first, n), 0 } };
++    if (!map_ops(r->buf, h, ops)) { [h release]; return false; }
++    fill_zero(r->buf, NSMakeRange(first * kTile, n * kTile));
++    dmn_sub_resource_track(h, 0);
++    r->extra.push_back(h);
++    r->grown[g] = 1;
++    return true;
++}
++
++API_AVAILABLE(macos(26.0))
++void* watcher(void*) {
++    pthread_setname_np("dmn-prefix-watch");
++    const uint64_t poll_ms = env_u64("DMN_PREFIX_POLL_MS", 500);
++    for (;;) {
++        usleep((useconds_t)(poll_ms * 1000));
++        std::lock_guard<std::mutex> lk(g_mtx);
++        for (Rec* r : g_recs) {
++            if (!r->buf) continue;
++            /* read one tile of every not yet grown group: it is the sentinel */
++            std::vector<uint64_t> gs;
++            for (uint64_t g = 0; g < r->ngroups; g++) if (!r->grown[g]) gs.push_back(g);
++            for (size_t base = 0; base < gs.size(); base += 256) {
++                size_t cnt = std::min<size_t>(256, gs.size() - base);
++                @autoreleasepool {
++                    id<MTLCommandBuffer> cb = [g_q commandBuffer];
++                    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
++                    for (size_t i = 0; i < cnt; i++) {
++                        uint64_t first = r->prefix_tiles + gs[base + i] * r->group_tiles;
++                        [be copyFromBuffer:r->buf sourceOffset:first * kTile
++                                  toBuffer:g_probe destinationOffset:i * kTile size:kTile];
++                    }
++                    [be endEncoding];
++                    [cb commit];
++                    [cb waitUntilCompleted];
++                }
++                const uint64_t* p = (const uint64_t*)[g_probe contents];
++                for (size_t i = 0; i < cnt; i++) {
++                    const uint64_t* w = p + i * (kTile / 8);
++                    bool nz = false;
++                    for (size_t k = 0; k < kTile / 8; k++) if (w[k]) { nz = true; break; }
++                    if (!nz) continue;
++                    uint64_t g = gs[base + i];
++                    bool ok = grow_group(r, g);
++                    uint64_t backed = r->prefix_tiles;
++                    for (uint64_t x = 0; x < r->ngroups; x++) if (r->grown[x]) backed += r->group_tiles;
++                    DMN_WARN("prefix: #%llu grew: group %llu (%llu-%llu MiB) was written%s; "
++                             "now %llu MiB of %llu MiB backed",
++                             (unsigned long long)r->serial, (unsigned long long)g,
++                             (unsigned long long)((r->prefix_tiles + g * r->group_tiles) * kTile >> 20),
++                             (unsigned long long)((r->prefix_tiles + (g + 1) * r->group_tiles) * kTile >> 20),
++                             ok ? "" : " -- GROW FAILED",
++                             (unsigned long long)(backed * kTile >> 20),
++                             (unsigned long long)(r->len >> 20));
++                }
++            }
++        }
++    }
++    return nullptr;
++}
++
++} // namespace
++
++/* Returns true when armed: the caller then also passes
++ * D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, because D3DMetal otherwise zero-fills a
++ * DEFAULT buffer through [buffer contents] on the CPU, and a placement sparse
++ * buffer is GPU-only (contents == NULL). The prefix and sentinels are zeroed
++ * on the GPU here instead. */
++extern "C" bool dmn_prefix_arm(uint64_t width) {
++    if (enabled() && width >= (env_u64("DMN_PREFIX_MIN_MB", 1024) << 20)) {
++        t_armed = width;
++        return true;
++    }
++    return false;
++}
++
++extern "C" void dmn_prefix_disarm(void) { t_armed = 0; }
++
++/* From swz_dev_newheap: the dedicated heap of an armed big buffer becomes a
++ * small placement heap: prefix tiles + one sentinel tile per tail group.
++ * Returns +1 or nil (then D3DMetal's request proceeds unchanged). */
++extern "C" id dmn_prefix_try_newheap(id device, MTLHeapDescriptor* desc) {
++    if (!t_armed || !desc || desc.size < t_armed) return nil;
++    if (@available(macOS 26.0, *)) {
++        const uint64_t len = t_armed;
++        t_armed = 0; /* one shot */
++        const uint64_t tiles = (len + kTile - 1) / kTile;
++        uint64_t prefix = std::min<uint64_t>(tiles, (env_u64("DMN_PREFIX_MB", 64) << 20) / kTile);
++        uint64_t group = std::max<uint64_t>(1, (env_u64("DMN_PREFIX_GROUP_MB", 32) << 20) / kTile);
++        uint64_t ngroups = (tiles - prefix + group - 1) / group;
++        std::lock_guard<std::mutex> lk(g_mtx);
++        if (!ensure_queues((id<MTLDevice>)device)) {
++            DMN_WARN("prefix: no MTL4 queue/event; big buffer stays fully backed");
++            return nil;
++        }
++        MTLHeapDescriptor* hd = [[MTLHeapDescriptor alloc] init];
++        hd.type = MTLHeapTypePlacement;
++        hd.storageMode = MTLStorageModePrivate;
++        hd.size = (prefix + ngroups) * kTile;
++        hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
++        id<MTLHeap> h = [(id<MTLDevice>)device newHeapWithDescriptor:hd];
++        [hd release];
++        if (!h) return nil;
++        Rec* r = new Rec;
++        r->heap = h;            /* our +1 */
++        r->len = len;
++        r->prefix_tiles = prefix;
++        r->group_tiles = group;
++        r->ngroups = ngroups;
++        r->grown.assign(ngroups, 0);
++        r->serial = ++g_serial;
++        g_recs.push_back(r);
++        DMN_WARN("prefix: #%llu %llu MiB buffer: substitute heap %llu MiB "
++                 "(%llu MiB prefix + %llu sentinel tiles), D3DMetal asked %llu MiB",
++                 (unsigned long long)r->serial, (unsigned long long)(len >> 20),
++                 (unsigned long long)((prefix + ngroups) * kTile >> 20),
++                 (unsigned long long)(prefix * kTile >> 20), (unsigned long long)ngroups,
++                 (unsigned long long)(desc.size >> 20));
++        if (!g_thread) {
++            g_thread = true;
++            pthread_t t;
++            pthread_create(&t, nullptr, watcher, nullptr);
++            pthread_detach(t);
++        }
++        return [h retain];      /* +1 for D3DMetal */
++    }
++    return nil;
++}
++
++/* From swz_heap_newbuf: a buffer cut from a substitute heap becomes the
++ * (shared) sparse buffer. Returns +1 or nil. */
++extern "C" id dmn_prefix_try_heap_newbuf(id heap, NSUInteger length,
++                                          MTLResourceOptions opts) {
++    if (@available(macOS 26.0, *)) {
++        std::lock_guard<std::mutex> lk(g_mtx);
++        Rec* r = nullptr;
++        for (Rec* x : g_recs) if (x->heap == heap) { r = x; break; }
++        if (!r) return nil;
++        if (r->buf) {
++            if (length > [r->buf length])
++                DMN_WARN("prefix: #%llu second buffer of %lu > %lu bytes from the substitute heap",
++                         (unsigned long long)r->serial, (unsigned long)length,
++                         (unsigned long)[r->buf length]);
++            return [r->buf retain];
++        }
++        id<MTLDevice> dev = [(id<MTLHeap>)heap device];
++        MTLResourceOptions o = (opts & ~MTLResourceStorageModeMask) | MTLResourceStorageModePrivate;
++        id<MTLBuffer> b = [dev newBufferWithLength:r->len options:o
++                           placementSparsePageSize:MTLSparsePageSize64];
++        if (!b) {
++            DMN_ERROR("prefix: #%llu sparse buffer of %llu MiB failed", (unsigned long long)r->serial,
++                      (unsigned long long)(r->len >> 20));
++            return nil;
++        }
++        std::vector<MTL4UpdateSparseBufferMappingOperation> ops;
++        ops.push_back({ MTLSparseTextureMappingModeMap, NSMakeRange(0, r->prefix_tiles), 0 });
++        const uint64_t tiles = r->len / kTile;
++        for (uint64_t g = 0; g < r->ngroups; g++) {
++            uint64_t first = r->prefix_tiles + g * r->group_tiles;
++            uint64_t last = std::min<uint64_t>(tiles, first + r->group_tiles);
++            for (uint64_t t = first; t < last; t++)
++                ops.push_back({ MTLSparseTextureMappingModeMap, NSMakeRange(t, 1),
++                                (NSUInteger)(r->prefix_tiles + g) });
++        }
++        if (!map_ops(b, (id<MTLHeap>)heap, ops)) {
++            DMN_ERROR("prefix: #%llu mapping timed out", (unsigned long long)r->serial);
++            [b release];
++            return nil;
++        }
++        /* zero the prefix and every sentinel (one tile per group) */
++        std::vector<NSRange> zr{ NSMakeRange(0, r->prefix_tiles * kTile) };
++        for (uint64_t g = 0; g < r->ngroups; g++)
++            zr.push_back(NSMakeRange((r->prefix_tiles + g * r->group_tiles) * kTile, kTile));
++        if (!fill_zero_ranges(b, zr))
++            DMN_WARN("prefix: #%llu zero fill failed", (unsigned long long)r->serial);
++        dmn_sub_resource_track(b, 0);
++        dmn_sub_resource_track(heap, 0);
++        r->buf = b;             /* our +1 */
++        DMN_WARN("prefix: #%llu sparse buffer %llu MiB gpu 0x%llx ready (%zu map ops)",
++                 (unsigned long long)r->serial, (unsigned long long)(r->len >> 20),
++                 (unsigned long long)[b gpuAddress], ops.size());
++        return [b retain];      /* +1 for D3DMetal */
++    }
++    return nil;
++}
+diff --git a/src/dmn_share_metal.mm b/src/dmn_share_metal.mm
+index eef73fc..f96441f 100644
+--- a/src/dmn_share_metal.mm
++++ b/src/dmn_share_metal.mm
+@@ -1356,6 +1356,14 @@ void trace_alloc(const char* what, bool substituted, unsigned long long bytes,
+ }
+ 
+ extern "C" id dmn_sparse_try_substitute(id device, MTLTextureDescriptor* desc);
++extern "C" void dmn_bigbuf_note(id buffer);  /* dmn_bigbuf.mm (diagnostic) */
++extern "C" void dmn_gputime_commit(id cb);   /* dmn_gputime.mm (diagnostic) */
++extern "C" bool dmn_gputime_events_enabled(void);
++extern "C" void dmn_gputime_on_wait(id cb, id ev, uint64_t v);
++extern "C" void dmn_gputime_on_signal(id cb, id ev, uint64_t v);
++extern "C" void dmn_gputime_on_cpu_signal(id ev, uint64_t v, const void* caller);
++extern "C" id dmn_prefix_try_newheap(id device, MTLHeapDescriptor* desc);   /* dmn_prefix.mm */
++extern "C" id dmn_prefix_try_heap_newbuf(id heap, NSUInteger length, MTLResourceOptions opts);
+ extern "C" void dmn_sub_resource_track(id res, int sparse) {
+     sub_resource_track(res, sparse != 0);
+ }
+@@ -1454,8 +1462,10 @@ id swz_dev_newbuf(id self, SEL _cmd, NSUInteger length, MTLResourceOptions opts)
+         snprintf(eb, sizeof eb, "opts=0x%lx", (unsigned long)opts);
+         trace_alloc("dev_newbuf", false, length, eb);
+     }
+-    return ((id (*)(id, SEL, NSUInteger, MTLResourceOptions))orig)(
++    id nb = ((id (*)(id, SEL, NSUInteger, MTLResourceOptions))orig)(
+         self, _cmd, length, opts);
++    dmn_bigbuf_note(nb);
++    return nb;
+ }
+ 
+ /* Heap placed path: -[heap newBufferWithLength:options:offset:] (ignore
+@@ -1464,6 +1474,10 @@ id swz_dev_newbuf(id self, SEL _cmd, NSUInteger length, MTLResourceOptions opts)
+ id swz_heap_newbuf(id self, SEL _cmd, NSUInteger length, MTLResourceOptions opts,
+                    NSUInteger offset) {
+     IMP orig = lookup_orig(object_getClass(self), _cmd);
++    if (id pb = dmn_prefix_try_heap_newbuf(self, length, opts)) {
++        trace_alloc("heap_newbuf", true, length, "PREFIX");
++        return pb;
++    }
+     if (t_arm.armed && t_arm.kind == DMN_SHARE_BUFFER) {
+         id<MTLHeap> heap = (id<MTLHeap>)self;
+         id<MTLBuffer> sub = substitute_buffer([heap device], length);
+@@ -1485,8 +1499,10 @@ id swz_heap_newbuf(id self, SEL _cmd, NSUInteger length, MTLResourceOptions opts
+                  (unsigned long)offset, (void*)self);
+         trace_alloc("heap_newbuf", false, length, eb);
+     }
+-    return ((id (*)(id, SEL, NSUInteger, MTLResourceOptions, NSUInteger))orig)(
++    id hb = ((id (*)(id, SEL, NSUInteger, MTLResourceOptions, NSUInteger))orig)(
+         self, _cmd, length, opts, offset);
++    dmn_bigbuf_note(hb);
++    return hb;
+ }
+ 
+ /* Lazily swizzle a heap class's placed-texture and placed-buffer creators on
+@@ -1507,9 +1523,11 @@ void ensure_heap_class_swizzled(Class heapClass) {
+  * ever allocates a placed resource from them. */
+ id swz_dev_newheap(id self, SEL _cmd, MTLHeapDescriptor* desc) {
+     IMP orig = lookup_orig(object_getClass(self), _cmd);
+-    id heap = orig
+-        ? ((id (*)(id, SEL, MTLHeapDescriptor*))orig)(self, _cmd, desc)
+-        : nil;
++    id heap = dmn_prefix_try_newheap(self, desc);
++    if (!heap)
++        heap = orig
++            ? ((id (*)(id, SEL, MTLHeapDescriptor*))orig)(self, _cmd, desc)
++            : nil;
+     if (heap)
+         ensure_heap_class_swizzled(object_getClass(heap));
+     if (alloc_trace_enabled()) {
+@@ -2119,13 +2137,97 @@ void ensure_texture_class_swizzled(id tex) {
+  * would stall the barrier -- and every removal behind it -- forever. */
+ void swz_cb_commit(id self, SEL _cmd) {
+     residency_cb_committed((id<MTLCommandBuffer>)self);
++    dmn_gputime_commit(self); /* dmn_gputime.mm (diagnostic) */
+     IMP orig = lookup_orig(object_getClass(self), _cmd);
+     if (orig)
+         ((void (*)(id, SEL))orig)(self, _cmd);
+ }
+ 
++/* == Event wait/signal recording for dmn_gputime.mm (diagnostic) ======== */
++void swz_ev_set_signaled(id self, SEL _cmd, uint64_t v) {
++    dmn_gputime_on_cpu_signal(self, v, __builtin_return_address(0));
++    IMP orig = lookup_orig(object_getClass(self), _cmd);
++    if (orig)
++        ((void (*)(id, SEL, uint64_t))orig)(self, _cmd, v);
++}
++
++void ensure_event_class_swizzled(id ev) {
++    if (!ev || ![ev respondsToSelector:@selector(setSignaledValue:)])
++        return;
++    static const SwizzleJob jobs[] = {
++        { @selector(setSignaledValue:), (IMP)swz_ev_set_signaled },
++    };
++    static std::atomic<Class> memo{nullptr};
++    install_swizzles(object_getClass(ev), jobs, sizeof(jobs) / sizeof(jobs[0]),
++                     "shared-event", &memo);
++}
++
++void swz_cb_wait_ev(id self, SEL _cmd, id ev, uint64_t v) {
++    ensure_event_class_swizzled(ev);
++    dmn_gputime_on_wait(self, ev, v);
++    IMP orig = lookup_orig(object_getClass(self), _cmd);
++    if (orig)
++        ((void (*)(id, SEL, id, uint64_t))orig)(self, _cmd, ev, v);
++}
++
++/* Private variant; AGX declares the timeout as uint32_t ("v@:@QI"). */
++void swz_cb_wait_ev_to(id self, SEL _cmd, id ev, uint64_t v, uint32_t to) {
++    ensure_event_class_swizzled(ev);
++    dmn_gputime_on_wait(self, ev, v);
++    IMP orig = lookup_orig(object_getClass(self), _cmd);
++    if (orig)
++        ((void (*)(id, SEL, id, uint64_t, uint32_t))orig)(self, _cmd, ev, v, to);
++}
++
++void swz_cb_signal_ev(id self, SEL _cmd, id ev, uint64_t v) {
++    ensure_event_class_swizzled(ev);
++    dmn_gputime_on_signal(self, ev, v);
++    IMP orig = lookup_orig(object_getClass(self), _cmd);
++    if (orig)
++        ((void (*)(id, SEL, id, uint64_t))orig)(self, _cmd, ev, v);
++}
++
++/* Type encoding without the frame offsets, e.g. "v@:@QQ". */
++bool method_types_are(Class cls, SEL sel, const char* want) {
++    Method m = class_getInstanceMethod(cls, sel);
++    const char* t = m ? method_getTypeEncoding(m) : nullptr;
++    if (!t)
++        return false;
++    char buf[64];
++    size_t n = 0;
++    for (; *t && n + 1 < sizeof buf; t++)
++        if (!(*t >= '0' && *t <= '9'))
++            buf[n++] = *t;
++    buf[n] = 0;
++    return !strcmp(buf, want);
++}
++
++void ensure_cmdbuf_event_swizzled(Class cbc) {
++    static std::atomic<Class> memo{nullptr};
++    if (!cbc || memo.load(std::memory_order_acquire) == cbc)
++        return;
++    if (dmn_gputime_events_enabled()) {
++        SwizzleJob jobs[3];
++        size_t n = 0;
++        if (method_types_are(cbc, @selector(encodeWaitForEvent:value:), "v@:@Q"))
++            jobs[n++] = { @selector(encodeWaitForEvent:value:), (IMP)swz_cb_wait_ev };
++        if (method_types_are(cbc, @selector(encodeSignalEvent:value:), "v@:@Q"))
++            jobs[n++] = { @selector(encodeSignalEvent:value:), (IMP)swz_cb_signal_ev };
++        SEL to = sel_registerName("encodeWaitForEvent:value:timeout:");
++        if (method_types_are(cbc, to, "v@:@QI"))
++            jobs[n++] = { to, (IMP)swz_cb_wait_ev_to };
++        else if (class_getInstanceMethod(cbc, to))
++            DMN_WARN("gputime: %s encodeWaitForEvent:value:timeout: has types %s; "
++                     "not hooked", class_getName(cbc),
++                     method_getTypeEncoding(class_getInstanceMethod(cbc, to)));
++        install_swizzles(cbc, jobs, n, "event-wait", nullptr);
++    }
++    memo.store(cbc, std::memory_order_release);
++}
++
+ /* Runs for every command buffer, so the memo fast path matters here. */
+ void ensure_cmdbuf_class_swizzled(Class cbc) {
++    ensure_cmdbuf_event_swizzled(cbc);
+     static const SwizzleJob jobs[] = {
+         { @selector(renderCommandEncoderWithDescriptor:), (IMP)swz_cb_rce },
+         { @selector(computeCommandEncoder), (IMP)swz_cb_cce },

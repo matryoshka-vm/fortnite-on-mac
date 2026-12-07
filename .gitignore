@@ -1,0 +1,12 @@
+# Built and downloaded parts are never part of this repo
+build/
+build-gpu/
+deps/
+src/
+vm/
+media/
+*.qcow2
+*.fd
+*.log
+.DS_Store
+__pycache__/

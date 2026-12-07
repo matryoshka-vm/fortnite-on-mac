@@ -1,0 +1,16 @@
+#!/bin/zsh
+# Run a command line on the signed-in user's visible desktop (SSH sessions are
+# session-0 isolated). Writes the command to a guest script file, then a one-shot
+# interactive scheduled task runs it — avoids quoting issues with nested quotes.
+# Usage: host-probe/vm-gui '<full command line to run on the desktop>'
+d="${0:A:h}"
+cmd="$1"
+# Base64 the command so arbitrary quotes survive SSH + PowerShell + the file write.
+b64=$(printf '%s' "$cmd" | base64)
+exec "$d/vm" "\$c=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$b64')); \
+Set-Content -Path 'C:\\Users\\Public\\vmgui.cmd' -Value \$c -Encoding ascii; \
+\$a=New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c C:\\Users\\Public\\vmgui.cmd'; \
+\$p=New-ScheduledTaskPrincipal -UserId 'hvci' -LogonType Interactive; \
+\$s=New-ScheduledTaskSettingsSet -Priority 4 -ExecutionTimeLimit 0; Register-ScheduledTask -TaskName 'vm-gui' -Action \$a -Principal \$p -Settings \$s -Force | Out-Null; \
+Start-ScheduledTask -TaskName 'vm-gui'; Start-Sleep 2; \
+'task result: ' + (Get-ScheduledTaskInfo -TaskName 'vm-gui').LastTaskResult"
